@@ -26,21 +26,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
-import org.futo.voiceinput.ggml.DecodingMode
-import org.futo.voiceinput.ml.RunState
-import org.futo.voiceinput.ml.WhisperModelWrapper
-import org.futo.voiceinput.settings.BEAM_SEARCH
-import org.futo.voiceinput.settings.DISALLOW_SYMBOLS
+import org.futo.voiceinput.settings.AZURE_SERVICE_REGION
+import org.futo.voiceinput.settings.AZURE_SUBSCRIPTION_KEY
 import org.futo.voiceinput.settings.ENABLE_30S_LIMIT
-import org.futo.voiceinput.settings.ENABLE_MULTILINGUAL
-import org.futo.voiceinput.settings.ENGLISH_MODEL_INDEX
 import org.futo.voiceinput.settings.IS_VAD_ENABLED
-import org.futo.voiceinput.settings.LANGUAGE_TOGGLES
-import org.futo.voiceinput.settings.MULTILINGUAL_MODEL_INDEX
-import org.futo.voiceinput.settings.PERSONAL_DICTIONARY
-import org.futo.voiceinput.settings.USE_LANGUAGE_SPECIFIC_MODELS
 import org.futo.voiceinput.settings.getSetting
-import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.ShortBuffer
 import kotlin.math.min
@@ -58,17 +50,14 @@ enum class MagnitudeState {
 abstract class AudioRecognizer {
     private var isRecording = false
     private var recorder: AudioRecord? = null
+    private var azureRecognizer: AzureRecognizer? = null
 
     fun isCurrentlyRecording(): Boolean {
         return isRecording
     }
 
-    private var model: WhisperModelWrapper? = null
-
     private var floatSamples: FloatBuffer = FloatBuffer.allocate(16000 * 30)
     private var recorderJob: Job? = null
-    private var modelJob: Job? = null
-    private var loadModelJob: Job? = null
 
     private var canExpandSpace = true
     private fun expandSpaceIfAllowed(): Boolean {
@@ -90,7 +79,6 @@ abstract class AudioRecognizer {
     protected abstract fun finished(result: String)
     protected abstract fun languageDetected(result: String)
     protected abstract fun partialResult(result: String)
-    protected abstract fun decodingStatus(status: RunState)
 
     protected abstract fun loading()
     protected abstract fun needPermission()
@@ -128,18 +116,12 @@ abstract class AudioRecognizer {
         isVADPaused = false
         recorder?.stop()
         recorderJob?.cancel()
-        modelJob?.cancel()
+        azureRecognizer?.stop()
         isRecording = false
 
         floatSamples.clear()
 
         unfocusAudio()
-
-        lifecycleScope.launch {
-            modelJob?.join()
-            model?.close()
-            model = null
-        }
     }
 
     protected fun openPermissionSettings() {
@@ -182,94 +164,6 @@ abstract class AudioRecognizer {
             }
         }catch(e: Exception) {
             e.printStackTrace()
-        }
-    }
-
-    private suspend fun tryLoadModelOrCancel(primaryModel: ModelData, secondaryModelP: ModelData?) {
-        val secondaryModel = if(context.getSetting(USE_LANGUAGE_SPECIFIC_MODELS)) { secondaryModelP } else { null }
-        try {
-            model = WhisperModelWrapper(
-                context,
-                primaryModel,
-                secondaryModel,
-                context.getSetting(DISALLOW_SYMBOLS),
-                context.getSetting(LANGUAGE_TOGGLES),
-                onStatusUpdate = {
-                    decodingStatus(it)
-                },
-                onPartialDecode = {
-                    lifecycleScope.launch {
-                        withContext(Dispatchers.Main) {
-                            partialResult(it)
-                        }
-                    }
-                }
-            )
-        } catch (e: IOException) {
-            context.startModelDownloadActivity(
-                listOf(primaryModel).let {
-                    if (secondaryModel != null) it + secondaryModel
-                    else it
-                }
-            )
-            cancelRecognizer()
-        }
-    }
-
-    private suspend fun loadModelInner() {
-        try {
-            val englishModelIdx = context.getSetting(ENGLISH_MODEL_INDEX)
-            val multilingualModelIdx = context.getSetting(MULTILINGUAL_MODEL_INDEX)
-            val languages = context.getSetting(LANGUAGE_TOGGLES)
-            val isMultilingual = context.getSetting(ENABLE_MULTILINGUAL)
-
-            if (forcedLanguage != null) {
-                tryLoadModelOrCancel(
-                    if (forcedLanguage == "en") {
-                        ENGLISH_MODELS[englishModelIdx]
-                    } else {
-                        MULTILINGUAL_MODELS[multilingualModelIdx]
-                    },
-
-                    null
-                )
-            } else {
-                if (isMultilingual) {
-                    tryLoadModelOrCancel(
-                        MULTILINGUAL_MODELS[multilingualModelIdx],
-                        if (languages.contains("en")) {
-                            ENGLISH_MODELS[englishModelIdx]
-                        } else {
-                            null
-                        }
-                    )
-                } else {
-                    tryLoadModelOrCancel(
-                        ENGLISH_MODELS[englishModelIdx],
-                        null
-                    )
-                }
-            }
-        } catch(e: OutOfMemoryError) {
-            decodingStatus(RunState.OOMError)
-
-            for(i in 0 until 2) {
-                System.gc()
-                System.runFinalization()
-                delay(500L)
-            }
-
-            return loadModelInner()
-        }
-    }
-
-    private fun loadModel() {
-        if (model == null) {
-            loadModelJob = lifecycleScope.launch {
-                withContext(Dispatchers.Default) {
-                    loadModelInner()
-                }
-            }
         }
     }
 
@@ -339,6 +233,17 @@ abstract class AudioRecognizer {
             focusAudio()
             isRecording = true
 
+            lifecycleScope.launch {
+                val subscriptionKey = context.getSetting(AZURE_SUBSCRIPTION_KEY)
+                val serviceRegion = context.getSetting(AZURE_SERVICE_REGION)
+
+                azureRecognizer = AzureRecognizer(subscriptionKey, serviceRegion) { result ->
+                    finished(result)
+                }
+                azureRecognizer?.start()
+            }
+
+
             val canMicBeBlocked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 (context.getSystemService(SensorPrivacyManager::class.java) as SensorPrivacyManager).supportsSensorToggle(
                     SensorPrivacyManager.Sensors.MICROPHONE
@@ -365,7 +270,7 @@ abstract class AudioRecognizer {
                         .build()
 
                     val shouldUseVad = context.getSetting(IS_VAD_ENABLED)
-                    
+
                     val vadSampleBuffer = ShortBuffer.allocate(480)
                     var numConsecutiveNonSpeech = 0
                     var numConsecutiveSpeech = 0
@@ -381,10 +286,13 @@ abstract class AudioRecognizer {
 
                         if(!isRecording || recorder!!.recordingState != AudioRecord.RECORDSTATE_RECORDING) break
 
-                        if(floatSamples.remaining() < 1600 && !expandSpaceIfAllowed()) {
-                            withContext(Dispatchers.Main){ finishRecognizer() }
-                            break
+                        val buffer = ByteBuffer.allocate(nRead * 2)
+                        buffer.order(ByteOrder.LITTLE_ENDIAN)
+                        for (i in 0 until nRead) {
+                            buffer.putShort(samples[i])
                         }
+                        azureRecognizer?.write(buffer.array())
+
 
                         // Run VAD
                         if(shouldUseVad && !isVADPaused) {
@@ -487,61 +395,10 @@ abstract class AudioRecognizer {
                     }
                 }
             }
-
-            // We can only load model now, because the model loading may fail and need to cancel
-            // everything we just did.
-            // TODO: We could check if the model exists before doing all this work
-            loadModel()
-
             recordingStarted()
         } catch(e: SecurityException){
             // It's possible we may have lost permission, so let's just ask for permission again
             needPermission()
-        }
-    }
-
-    private suspend fun runModel(){
-        if(loadModelJob != null && loadModelJob!!.isActive) {
-            println("Model was not finished loading...")
-            loadModelJob!!.join()
-        }else if(model == null) {
-            println("Model was null by the time runModel was called...")
-            loadModel()
-            loadModelJob!!.join()
-        }
-
-        val floatArray = floatSamples.array().sliceArray(0 until floatSamples.position())
-
-        val words = context.getSetting(PERSONAL_DICTIONARY)
-        val decodingMode = if(context.getSetting(BEAM_SEARCH)){ DecodingMode.BeamSearch5 } else { DecodingMode.Greedy }
-
-        yield()
-        val text = try {
-            model!!.run(floatArray, words, forcedLanguage, decodingMode)
-        } catch(e: OutOfMemoryError) {
-            decodingStatus(RunState.OOMError)
-            model!!.close()
-            model = null
-            loadModelJob = null
-
-            for(i in 0 until 2) {
-                System.gc()
-                System.runFinalization()
-                delay(500L)
-            }
-
-            loadModel()
-
-            return runModel()
-        }
-
-        model!!.close()
-        model = null
-
-        lifecycleScope.launch {
-            withContext(Dispatchers.Main) {
-                finished(text)
-            }
         }
     }
 
@@ -558,10 +415,6 @@ abstract class AudioRecognizer {
 
         processing()
 
-        modelJob = lifecycleScope.launch {
-            withContext(Dispatchers.Default) {
-                runModel()
-            }
-        }
+        azureRecognizer?.stop()
     }
 }
